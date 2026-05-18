@@ -3,10 +3,11 @@ package facades
 import (
 	"context"
 	"fmt"
-	"log"
-	"os"
+	"log/slog"
 	"sync"
 	"time"
+
+	"boilerplate-go-rest/config"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -17,26 +18,34 @@ var (
 )
 
 // ConnectRedis initializes the Redis connection using singleton pattern.
-func ConnectRedis() *redis.Client {
+func ConnectRedis(cfg *config.Config) *redis.Client {
 	redisOnce.Do(func() {
-		redisHost := getEnv("REDIS_HOST", "localhost")
-		redisPort := getEnv("REDIS_PORT", "6379")
-		redisPassword := getEnv("REDIS_PASSWORD", "")
-		redisDB := getEnvInt("REDIS_DB", 0)
-
 		RedisClient = redis.NewClient(&redis.Options{
-			Addr:     fmt.Sprintf("%s:%s", redisHost, redisPort),
-			Password: redisPassword,
-			DB:       redisDB,
+			Addr:         cfg.Redis.Addr(),
+			Password:     cfg.Redis.Password,
+			DB:           cfg.Redis.DB,
+			DialTimeout:  cfg.Redis.DialTimeout,
+			ReadTimeout:  cfg.Redis.ReadTimeout,
+			WriteTimeout: cfg.Redis.WriteTimeout,
+			PoolSize:     cfg.Redis.PoolSize,
 		})
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		if err := RedisClient.Ping(ctx).Err(); err != nil {
-			log.Printf("Warning: Failed to connect to Redis: %v", err)
+			slog.Warn("Failed to connect to Redis (non-fatal)",
+				slog.String("error", err.Error()),
+				slog.String("addr", cfg.Redis.Addr()),
+			)
+			// Don't panic - Redis is optional for some features
 		} else {
-			log.Println("Redis connection established successfully")
+			info, _ := RedisClient.Info(ctx, "server").Result()
+			_ = info
+			slog.Info("Redis connection established",
+				slog.String("addr", cfg.Redis.Addr()),
+				slog.Int("pool_size", cfg.Redis.PoolSize),
+			)
 		}
 	})
 
@@ -47,29 +56,17 @@ func ConnectRedis() *redis.Client {
 func CloseRedis() {
 	if RedisClient != nil {
 		if err := RedisClient.Close(); err != nil {
-			log.Printf("Error closing Redis connection: %v", err)
+			slog.Error("Error closing Redis connection", slog.String("error", err.Error()))
 		} else {
-			log.Println("Redis connection closed")
+			slog.Info("Redis connection closed")
 		}
 	}
 }
 
-func getEnv(key, defaultValue string) string {
-	value := os.Getenv(key)
-	if value == "" {
-		return defaultValue
+// RedisHealthCheck pings Redis and returns an error if unhealthy
+func RedisHealthCheck(ctx context.Context) error {
+	if RedisClient == nil {
+		return fmt.Errorf("redis client not initialized")
 	}
-	return value
-}
-
-func getEnvInt(key string, defaultValue int) int {
-	value := os.Getenv(key)
-	if value == "" {
-		return defaultValue
-	}
-	var intValue int
-	if _, err := fmt.Sscanf(value, "%d", &intValue); err != nil {
-		return defaultValue
-	}
-	return intValue
+	return RedisClient.Ping(ctx).Err()
 }

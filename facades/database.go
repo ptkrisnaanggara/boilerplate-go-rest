@@ -1,14 +1,15 @@
 package facades
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"log"
-	"os"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/joho/godotenv"
+	"boilerplate-go-rest/config"
+
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -17,33 +18,60 @@ import (
 var (
 	DB    *gorm.DB
 	SqlDB *sql.DB
-	once  sync.Once
+	dbOnce sync.Once
 )
 
 // ConnectDB initializes the GORM DB connection using singleton pattern.
-func ConnectDB(envFiles ...string) *gorm.DB {
-	once.Do(func() {
-		loadEnv(envFiles...)
-		validateEnvVars([]string{"PG_HOST", "PG_PORT", "PG_DB", "PG_USER"})
-
-		dsn := buildDSN()
+func ConnectDB(cfg *config.Config) *gorm.DB {
+	dbOnce.Do(func() {
+		dsn := cfg.Database.DSN()
 		var err error
 
+		gormLogger := logger.New(
+			slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+			logger.Config{
+				SlowThreshold:             500 * time.Millisecond,
+				LogLevel:                  getGormLogLevel(cfg.App.Env),
+				Colorful:                  !cfg.IsProduction(),
+				IgnoreRecordNotFoundError: true,
+			},
+		)
+
 		DB, err = gorm.Open(postgres.Open(dsn), &gorm.Config{
-			Logger:      newGormLogger(),
+			Logger:      gormLogger,
 			PrepareStmt: true,
 		})
 		if err != nil {
-			log.Fatalf("Failed to connect to the database: %v", err)
+			slog.Error("Failed to connect to database", slog.String("error", err.Error()))
+			panic(fmt.Sprintf("Failed to connect to database: %v", err))
 		}
 
 		SqlDB, err = DB.DB()
 		if err != nil {
-			log.Fatalf("Failed to get SQL DB object: %v", err)
+			slog.Error("Failed to get SQL DB object", slog.String("error", err.Error()))
+			panic(fmt.Sprintf("Failed to get SQL DB object: %v", err))
 		}
 
-		configureConnectionPool(SqlDB)
-		log.Println("PostgreSQL database connection established successfully")
+		// Configure connection pool
+		SqlDB.SetMaxIdleConns(cfg.Database.MaxIdleConns)
+		SqlDB.SetMaxOpenConns(cfg.Database.MaxOpenConns)
+		SqlDB.SetConnMaxLifetime(cfg.Database.ConnMaxLifetime)
+		SqlDB.SetConnMaxIdleTime(cfg.Database.ConnMaxIdleTime)
+
+		// Verify connection
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := SqlDB.PingContext(ctx); err != nil {
+			slog.Error("Failed to ping database", slog.String("error", err.Error()))
+			panic(fmt.Sprintf("Failed to ping database: %v", err))
+		}
+
+		slog.Info("PostgreSQL connection established",
+			slog.String("host", cfg.Database.Host),
+			slog.String("database", cfg.Database.Name),
+			slog.Int("max_open_conns", cfg.Database.MaxOpenConns),
+		)
 	})
 
 	return DB
@@ -53,65 +81,20 @@ func ConnectDB(envFiles ...string) *gorm.DB {
 func CloseDB() {
 	if SqlDB != nil {
 		if err := SqlDB.Close(); err != nil {
-			log.Printf("Error closing DB connection: %v", err)
+			slog.Error("Error closing DB connection", slog.String("error", err.Error()))
 		} else {
-			log.Println("Database connection closed")
+			slog.Info("Database connection closed")
 		}
 	}
 }
 
-// ==============================
-// Helpers below
-// ==============================
-
-func loadEnv(files ...string) {
-	if len(files) == 0 {
-		return
+func getGormLogLevel(env string) logger.LogLevel {
+	switch env {
+	case "production":
+		return logger.Error
+	case "development":
+		return logger.Warn
+	default:
+		return logger.Warn
 	}
-	if err := godotenv.Load(files...); err != nil {
-		log.Printf("Could not load .env files: %v", err)
-	} else {
-		log.Println(".env files loaded successfully")
-	}
-}
-
-func validateEnvVars(required []string) {
-	for _, key := range required {
-		if os.Getenv(key) == "" {
-			log.Fatalf("Missing required environment variable: %s", key)
-		}
-	}
-}
-
-func buildDSN() string {
-	dsn := fmt.Sprintf(
-		"host=%s port=%s user=%s dbname=%s sslmode=disable TimeZone=UTC",
-		os.Getenv("PG_HOST"),
-		os.Getenv("PG_PORT"),
-		os.Getenv("PG_USER"),
-		os.Getenv("PG_DB"),
-	)
-	if pwd := os.Getenv("PG_PASSWORD"); pwd != "" {
-		dsn += fmt.Sprintf(" password=%s", pwd)
-	}
-	return dsn
-}
-
-func configureConnectionPool(db *sql.DB) {
-	db.SetMaxIdleConns(10)
-	db.SetMaxOpenConns(200)
-	db.SetConnMaxLifetime(15 * time.Minute)
-	db.SetConnMaxIdleTime(5 * time.Minute)
-}
-
-func newGormLogger() logger.Interface {
-	return logger.New(
-		log.New(os.Stdout, "\r\n", log.LstdFlags),
-		logger.Config{
-			SlowThreshold:             500 * time.Millisecond,
-			LogLevel:                  logger.Warn,
-			Colorful:                  true,
-			IgnoreRecordNotFoundError: false,
-		},
-	)
 }
