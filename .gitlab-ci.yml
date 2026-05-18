@@ -1,0 +1,113 @@
+stages:
+  - build
+  - beta
+  - prod
+  - release
+
+build:
+  stage: build
+  image: "registry.gitlab.com/gitlab-org/cluster-integration/auto-build-image:latest"
+  variables:
+    DOCKER_TLS_CERTDIR: ""
+    GC_REGISTRY_IMAGE: asia.gcr.io/$GCLOUD_PROJECT_ID/$CI_PROJECT_NAME
+    ENV_VARIABLE: ${CI_JOB_STAGE}_env
+  services:
+    - docker:26-dind
+  before_script:
+    - docker login -u _json_key -p "$(cat $GCLOUD_SERVICE_KEY)" https://asia.gcr.io
+  script:
+    - |
+      if [[ "$CI_COMMIT_REF_NAME" =~ ^hotfix.*$ ]]; then
+        cat deploy/beta.env >> .env
+        echo -e "\n" >> .env
+        cat $BETA_APP_ENV >> .env
+      elif [[ "$CI_COMMIT_REF_NAME" =~ ^release.*$ ]]; then
+        cat deploy/beta.env >> .env
+        echo -e "\n" >> .env
+        cat $BETA_APP_ENV >> .env
+      elif [[ "$CI_COMMIT_REF_NAME" =~ ^feature.*$ ]]; then
+        cat deploy/beta.env >> .env
+        echo -e "\n" >> .env
+        cat $BETA_APP_ENV >> .env
+      elif [[ "$CI_COMMIT_REF_NAME" == "master" ]]; then
+        cat deploy/prod.env >> .env
+        echo -e "\n" >> .env
+        cat $PROD_APP_ENV >> .env
+      fi
+      if [[ -z "$CI_COMMIT_TAG" ]]; then
+        export CI_APPLICATION_REPOSITORY=${CI_APPLICATION_REPOSITORY:-$GC_REGISTRY_IMAGE/$CI_COMMIT_REF_SLUG}
+        export CI_APPLICATION_TAG=${CI_APPLICATION_TAG:-$CI_COMMIT_SHA}
+      else
+        cat deploy/prod.env >> .env
+        echo -e "\n" >> .env
+        cat $PROD_APP_ENV >> .env
+        export CI_APPLICATION_REPOSITORY=${CI_APPLICATION_REPOSITORY:-$GC_REGISTRY_IMAGE}
+        export CI_APPLICATION_TAG=${CI_APPLICATION_TAG:-$CI_COMMIT_TAG}
+      fi
+    - /build/build.sh
+  rules:
+    - if: "$CI_COMMIT_TAG || $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != 'schedule'"
+
+beta:
+  image: "registry.gitlab.com/gitlab-org/cluster-integration/auto-deploy-image:v2.0.1"
+  variables:
+    GC_REGISTRY_IMAGE: asia.gcr.io/$GCLOUD_PROJECT_ID/$CI_PROJECT_NAME
+    KUBE_NAMESPACE: ${CI_PROJECT_NAME}-beta
+    MIN_REPLICAS: 1
+    MAX_REPLICAS: 2
+  stage: beta
+  before_script:
+    - apk add -u gettext
+    - export CI_TLS_HOST=beta-api.your-domain.com
+    - export CI_APPLICATION_REPOSITORY=${CI_APPLICATION_REPOSITORY:-$GC_REGISTRY_IMAGE/$CI_COMMIT_REF_SLUG}:${CI_COMMIT_SHA}
+    - export CI_REPLICAS=1
+    - export LIMIT_CPU=150m
+    - export LIMIT_MEMORY=1Gi
+  script:
+    - kubectl config get-contexts
+    - kubectl config use-context $KUBE_CONTEXT
+    - kubectl cluster-info
+    - kubectl create ns $KUBE_NAMESPACE --dry-run -o yaml | kubectl apply -f -
+    - envsubst < k8s/template-gke.yaml | kubectl apply -f -
+    - kubectl patch deployment ${CI_ENVIRONMENT_SLUG} -n $KUBE_NAMESPACE -p "{\"spec\":{\"template\":{\"metadata\":{\"labels\":{\"date\":\"$(date +%s)\"}}}}}"
+    - kubectl -n $KUBE_NAMESPACE rollout status deploy/${CI_ENVIRONMENT_SLUG}
+    - kubectl get all,ing -n $KUBE_NAMESPACE
+  environment:
+    name: beta
+    url: https://${CI_TLS_HOST}
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^release.*$/
+      when: manual
+    - if: $CI_COMMIT_BRANCH =~ /^hotfix.*$/
+      when: manual
+
+production:
+  image: "registry.gitlab.com/gitlab-org/cluster-integration/auto-deploy-image:v2.0.1"
+  variables:
+    GC_REGISTRY_IMAGE: asia.gcr.io/$GCLOUD_PROJECT_ID/$CI_PROJECT_NAME
+    KUBE_NAMESPACE: ${CI_PROJECT_NAME}-production
+    MIN_REPLICAS: 2
+    MAX_REPLICAS: 8
+  stage: release
+  before_script:
+    - apk add -u gettext
+    - export CI_TLS_HOST=api.your-domain.com
+    - export CI_APPLICATION_REPOSITORY=${CI_APPLICATION_REPOSITORY:-$GC_REGISTRY_IMAGE}:${CI_COMMIT_TAG}
+    - export CI_REPLICAS=2
+    - export LIMIT_CPU=1000m
+    - export LIMIT_MEMORY=2Gi
+  script:
+    - kubectl config get-contexts
+    - kubectl config use-context $KUBE_CONTEXT
+    - kubectl cluster-info
+    - kubectl create ns $KUBE_NAMESPACE --dry-run -o yaml | kubectl apply -f -
+    - envsubst < k8s/template-gke.yaml | kubectl apply -f -
+    - kubectl patch deployment ${CI_ENVIRONMENT_SLUG} -n $KUBE_NAMESPACE -p "{\"spec\":{\"template\":{\"metadata\":{\"labels\":{\"date\":\"$(date +%s)\"}}}}}"
+    - kubectl -n $KUBE_NAMESPACE rollout status deploy/${CI_ENVIRONMENT_SLUG}
+    - kubectl get all,ing -n $KUBE_NAMESPACE
+  environment:
+    name: production
+    url: https://${CI_TLS_HOST}
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual

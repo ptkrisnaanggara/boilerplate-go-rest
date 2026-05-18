@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${CI_ENVIRONMENT_SLUG}
+  namespace: ${KUBE_NAMESPACE}
+  annotations:
+    app.gitlab.com/app: ${CI_PROJECT_PATH_SLUG}
+    app.gitlab.com/env: ${CI_ENVIRONMENT_SLUG}
+spec:
+  replicas: ${CI_REPLICAS}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ${CI_ENVIRONMENT_SLUG}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        commit: "${CI_COMMIT_SHORT_SHA}"
+        app.kubernetes.io/name: ${CI_ENVIRONMENT_SLUG}
+    spec:
+      imagePullSecrets:
+        - name: gitlab-registry-${CI_PROJECT_PATH_SLUG}
+      containers:
+        - name: app
+          image: ${CI_APPLICATION_REPOSITORY}
+          imagePullPolicy: IfNotPresent
+          resources:
+            limits:
+              cpu: "${LIMIT_CPU}"
+              memory: "${LIMIT_MEMORY}"
+            requests:
+              cpu: "${LIMIT_CPU}"
+              memory: "${LIMIT_MEMORY}"
+          command: ["/bin/sh", "-c", "/main migrate:all && /main"]
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            successThreshold: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ${CI_ENVIRONMENT_SLUG}
+  namespace: ${KUBE_NAMESPACE}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ${CI_ENVIRONMENT_SLUG}
+  minReplicas: ${MIN_REPLICAS}
+  maxReplicas: ${MAX_REPLICAS}
+  metrics:
+    - resource:
+        name: memory
+        target:
+          averageUtilization: 70
+          type: Utilization
+      type: Resource
+    - resource:
+        name: cpu
+        target:
+          averageUtilization: 70
+          type: Utilization
+      type: Resource
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${CI_ENVIRONMENT_SLUG}
+  namespace: ${KUBE_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: ${CI_ENVIRONMENT_SLUG}
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  ports:
+    - name: http
+      port: 80
+      protocol: TCP
+      targetPort: 8080
+    - name: https
+      port: 443
+      protocol: TCP
+      targetPort: 8080
+  selector:
+    app.kubernetes.io/name: ${CI_ENVIRONMENT_SLUG}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ${CI_ENVIRONMENT_SLUG}
+  namespace: ${KUBE_NAMESPACE}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ${CI_ENVIRONMENT_SLUG}
